@@ -1,9 +1,7 @@
+# Modified for the RTX 2080 Ti fork. Run only on request.
 name: CI
 
 'on':
-  pull_request:
-  merge_group:
-  push:
   workflow_dispatch:
 
 permissions:

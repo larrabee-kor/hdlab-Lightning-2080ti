@@ -1,0 +1,10 @@
+HDLab Lightning for RTX 2080 Ti
+
+Derived from HDLab Lightning (https://github.com/pora1245/hdlab-Lightning)
+Copyright 2026 HDLab
+Apache License, Version 2.0
+
+larrabee-kor adapted the CUDA kernels and CMake build for Turing sm_75,
+added GPU reference tests, packaged 11 GB FITQ profiles and local serving
+scripts, documented measurements and made the CI workflow manual.
+The original README is preserved in docs/UPSTREAM_README.md.

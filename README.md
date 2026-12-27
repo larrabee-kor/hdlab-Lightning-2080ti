@@ -1,163 +1,106 @@
-# HDLab Lightning
+# HDLab Lightning for RTX 2080 Ti
 
-Ultra-lightweight general-purpose INT8 and FITQ Rust/CUDA LLM inference engine for Linux and native Windows 11. Supports `FITQ 1.0` mixed-precision trellis (`t2`, `t3`, `t3p5`, `t4`, `t5`, `plain8`), `W4A8` (`fractional_q4`), and `BF16` weights with `RHT_INT8` KV cache, tree-verified speculative decoding (`DFlash-2` v5.3 with exact stochastic `T>0` Top-4 tree, `DSpark`), RAM-streaming multimodal vision (14 pure-Rust image formats, `0 MiB` permanent GPU weights), hardware-agnostic SM/L2/bandwidth auto-tuning (zero single-card overrides), CUDA Graph decode/prefill execution, and an OpenAI-compatible HTTP/SSE gateway. GPU memory is sealed once at startup (`post_seal_calls = 0`), device kernels enforce zero register spills (`STACK:0 LOCAL:0`), and custom BF16/INT8 Tensor Core kernels remove all external GPU math library dependencies (`0` `cuBLAS`/`cuBLASLt`). Supports all INT8 Tensor Core-capable NVIDIA GPUs from Ampere through Blackwell and beyond (`sm_80`, `sm_86`, `sm_87`, `sm_89`, `sm_90`, `sm_100`, `sm_103`, `sm_120`, `sm_121` + `compute_80` PTX forward compatibility) with zero register spills across all architectures; physically verified on Ampere (`sm_80`, `sm_86`, native SASS and forced `compute_80` PTX JIT) and Blackwell (`sm_120`).
+[한국어](README.ko.md) · [Original README](docs/UPSTREAM_README.md)
 
-## Footprint
+This is a modified fork of [HDLab Lightning](https://github.com/pora1245/hdlab-Lightning/tree/c2dcadf44f9fa73e6526dff7534d7745eef0550b). It adds Turing (sm_75) support and tunes Muse Glimmer 1.5 30B FITQ inference for a single 11 GB RTX 2080 Ti. Start with **t3** for Korean answers. Try **t2** for faster decoding or repeated long prompts.
 
-Measured on Release builds:
-- Native Windows 11 single-arch (`sm_120`): `hdlab-serve.exe` `9.0 MiB` + `hdlab-worker.exe` `0.95 MiB` + `hdlab_backend.dll` `9.1 MiB` (`19.0 MiB` total).
-- Linux dual-arch (`sm_80;sm_86`): `hdlab-serve` `12.6 MiB` + `hdlab-worker` `1.9 MiB` + `libhdlab_backend.so` `40.3 MiB` (`54.8 MiB` total).
+## Measurements
 
-| Metric | HDLab Lightning | Typical PyTorch/vLLM stack | Reduction |
-|---|---:|---:|---:|
-| Runtime install (disk) | 19.0 MiB (Win `sm_120`) / 54.8 MiB (Linux `sm_80;sm_86`) | ~6-8 GB (`pip install vllm` + PyTorch/CUDA) | ~99% smaller |
-| Non-weight/KV GPU overhead | 78-240 MiB `F` arena (`post_seal_calls = 0`; `0 B` WDDM paging on Windows) | ~1.0-4.0 GiB (CUDA context, PyTorch allocator, graph/activation buffers) | ~80-92% smaller |
-| External ML & GPU math libraries | 0 (`libcudart` only on Linux; zero external NVIDIA DLLs on Windows) | Python, PyTorch, Triton, cuBLAS/cuBLASLt, cuDNN, NCCL | 100% removed |
-| Core source code | 84.3K LOC (18.5K Rust, 65.9K CUDA/C++) | - | - |
+| Engine | Weights | Mean decode tokens/s | Manually correct |
+|---|---|---:|---:|
+| This fork | FITQ t3 | 40.38 | 20/20 |
+| This fork | FITQ t2 | 59.63 | 19/20 |
+| llama.cpp (5595b906) | IQ3_XXS | 22.25 | 20/20 |
 
-## Layout
+These are results for **different quantizations**. The comparison cannot isolate engine speed. We tested only one RTX 2080 Ti under WSL and a small sample of 20 Korean questions.
 
-| Path | Role |
-|---|---|
-| `crates/hdlab-serve` | HTTP/SSE gateway (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`, `/health/ready`, `/metrics`), reasoning/tool parsing, `LangGuard`, prefix-cache eviction, `SIGTERM` drain |
-| `crates/hdlab-worker`, `crates/hdlab-core`, `crates/hdlab-sys` | Isolated GPU worker supervisor (Linux POSIX / Windows Win32 Job Object + named shared memory), ring IPC, adaptive draft controller (`draft_verify_row_budget`), grammar masks (`llguidance`), C ABI bindings |
-| `cuda/core/`, `cuda/quant/` | Sealed static arena, custom `bf16_tc` Tensor Core GEMM/SwiGLU, GPU-parallel exact sampler, CUDA graph policy, `FITQ 1.0` (`t2`/`t3`/`t3p5`/`t4`/`t5`/`plain8`), `fractional_q4` W4A8, `BF16` linear, `safetensors` loader, `RHT_INT8` KV cache |
-| `cuda/models/`, `cuda/capabilities/`, `tools/` | Model drivers, speculative drafters (`DFlash-2`, `DSpark`), vision hooks, offline `fitq_repack` CLI |
+We averaged per-question generation rates, excluding prompt processing, at temperature 0 with a 4,096-token output budget. We used the llama.cpp chat template and matched the beginning-of-sequence token and prompt counts on all 20 inputs. The gateway did not expose token IDs for direct comparison. We graded final answers separately from reasoning. One extra short request reached llama.cpp during its run and may have affected timing.
 
-## Architecture
+## Build and download
 
-The HTTP gateway (`hdlab-serve`) runs in a separate OS process from the GPU worker (`hdlab-worker`) and communicates over a shared-memory ring (POSIX shared memory + futex on Linux; Win32 `CreateFileMappingW` + `WaitOnAddress` + Job Object lifecycle fencing on Windows 11). Per-stream bounded SSE channels isolate slow HTTP clients from the worker loop, and disconnected requests cancel at prefill chunk boundaries with slot and KV rollback.
-
-The CUDA backend pre-allocates and seals all weight, activation, and paged KV arenas during initialization (`post_seal_calls = 0`). On Windows 11, DXGI `QueryVideoMemoryInfo` budgets VRAM against the OS local budget to prevent WDDM host-memory paging. Decode and prefill paths execute via CUDA graphs with custom quantized GEMV/IMMA kernels, custom BF16/INT8 Tensor Core kernels (zero `cuBLASLt`), optional host-RAM embedding and codebook offload for 12-16 GB GPUs, batched GPU-parallel exact sampling across stochastic, logprobs, and grammar-masked requests, rotated INT8 KV compression (`RHT_INT8`), and adaptive speculative decoding (`DFlash-2` / `DSpark`).
-
-## Build
-
-### Linux (x86-64)
-
-Requires Linux x86-64, CUDA Toolkit (12.x/13.x), CMake `>= 3.24`, a C++20 compiler, Python `>= 3.10`, and Rust matching [`rust-toolchain.toml`](rust-toolchain.toml).
+Use an x86-64 Linux shell under WSL with a working NVIDIA GPU, CUDA Toolkit (tested with 13.3.1), CMake 3.24+, Make, a C++20 compiler, Python 3.10+, Rust **1.100.1** and the Hugging Face CLI (`hf`). Run from the repository root with CUDA tools on PATH. Use the default Cargo target directory.
 
 ```bash
-# Universal multi-arch fatbin + compute_80 PTX (Ampere/Ada/Hopper/Blackwell + future SM80+ GPUs):
-cmake --preset universal
-cmake --build build/universal -j"$(nproc)"
-ctest --test-dir build/universal --output-on-failure
-
-# Or build a smaller single/dual-arch target (any subset of 80/86/87/89/90/100/103/120/121 + 80-virtual):
-cmake -S . -B build \
-  -DHDLAB_WITH_CUDA=ON \
-  -DHDLAB_FAST_FMAD=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="80;86;80-virtual" \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j"$(nproc)"
-ctest --test-dir build --output-on-failure
-
-# Verify zero register spills and zero cuBLAS imports
-cuobjdump -res-usage build/cuda/libhdlab_backend.so | grep -E "STACK:[1-9]|LOCAL:[1-9]" && exit 1 || echo "0 spills"
-ldd build/cuda/libhdlab_backend.so | grep -i cublas && exit 1 || echo "0 cublas"
-
-# Host unit tests (CPU mock, no GPU required)
-cargo test --workspace
-
-# Serving binaries linked against libhdlab_backend.so
-HDLAB_BACKEND_LIB_DIR="$(pwd)/build/cuda" \
-  cargo build --release --bin hdlab-serve --bin hdlab-worker
-```
-
-### Windows 11 (native, no WSL2)
-
-Requires Visual Studio 2022 Build Tools (MSVC C++20), Ninja, CMake `>= 3.24`, CUDA Toolkit `>= 13.0`, and Rust (`x86_64-pc-windows-msvc`). Run from an x64 Native Tools Command Prompt:
-
-```bat
-cmake -S . -B build -G Ninja ^
-  -DCMAKE_BUILD_TYPE=Release ^
-  -DHDLAB_WITH_CUDA=ON ^
-  -DHDLAB_FAST_FMAD=ON ^
-  -DCMAKE_CUDA_ARCHITECTURES=120-real
-cmake --build build
-ctest --test-dir build --output-on-failure
-
-REM Verify zero external NVIDIA DLLs (KERNEL32 + MSVC CRT only)
-dumpbin /dependents build\cuda\hdlab_backend.dll
-
-REM Host tests (CPU mock) and serving binaries
-set HDLAB_BACKEND_LIB_DIR=
 cargo test --workspace --locked
-set HDLAB_BACKEND_LIB_DIR=%CD%\build\cuda
-cargo build --release --locked --bin hdlab-serve --bin hdlab-worker
+cmake --preset sm75
+cmake --build build/sm75 --target hdlab_backend -j 1
+HDLAB_BACKEND_LIB_DIR="$PWD/build/sm75/cuda" cargo build --release --locked -j 4 --bin hdlab-serve --bin hdlab-worker
 ```
 
-Without `HDLAB_BACKEND_LIB_DIR`, `hdlab-sys` compiles the CPU mock driver for host tests.
-
-## Usage
+Review the model terms below. Weights are downloaded separately. Set `variant=t2` before downloading to use the faster profile.
 
 ```bash
-LD_LIBRARY_PATH="$(pwd)/build/cuda:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}" \
-CUDA_MODULE_LOADING=EAGER \
-./target/release/hdlab-serve \
-  --profile configs/<profile>.toml \
-  --checkpoint /path/to/checkpoint-dir \
-  --listen 127.0.0.1:8080 \
-  --model <model-name> \
-  --api-key local
+variant=t3
+hf download pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning \
+  --revision 95704b4b96045d45f6229c68e822484af3dbc97f \
+  --include "$variant/*" LICENSE USAGE_POLICY.md --local-dir "$PWD/models"
 ```
+
+## Serve locally
+
+Keep the same Bash shell for all steps. Run one profile at a time. The server binds only to 127.0.0.1. Set `HDLAB_PORT` to an unused port if needed. The key stays in the environment.
 
 ```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Authorization: Bearer local" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"<model-name>","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}'
+export HDLAB_API_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export HDLAB_PORT=8080
+bash scripts/start.sh "$variant" "$PWD/models/$variant" &
+server_pid=$!
 ```
 
-Optional offline checkpoint repacking (`BF16` tensors to unrotated `Plain8` `INT8` with SHA-256 verification):
+Wait for readiness and send one request. The example prints only the final answer and finish reason.
 
 ```bash
-./build/tools/fitq_repack --input src/model.fitq --output dst/model.fitq --hc-plain8 --shared-plain8 --threads 8
+python3 - <<'PY'
+import json, os, time, urllib.request
+base = "http://127.0.0.1:" + os.environ["HDLAB_PORT"]
+headers = {"Authorization": "Bearer " + os.environ["HDLAB_API_KEY"],
+           "Content-Type": "application/json"}
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+for _ in range(120):
+    try:
+        with client.open(urllib.request.Request(base + "/health/ready", headers=headers), timeout=2):
+            break
+    except OSError:
+        time.sleep(1)
+else:
+    raise SystemExit("Server did not become ready")
+body = {"model": "muse-glimmer-1.5", "temperature": 0, "max_tokens": 4096,
+        "messages": [{"role": "user", "content": "대한민국의 수도는 어디인가요? 도시 이름 하나만 답하세요."}]}
+request = urllib.request.Request(base + "/v1/chat/completions", json.dumps(body).encode(), headers)
+with client.open(request, timeout=300) as response:
+    choice = json.load(response)["choices"][0]
+print(choice["message"]["content"], choice["finish_reason"])
+PY
 ```
 
-## Tested hardware and models
-
-All runs verified with `post_seal_calls = 0`, zero register spills (`STACK:0 LOCAL:0`), and zero `cuBLAS`/`cuBLASLt` dependencies:
-
-| Hardware / OS | Arch | Tested model | Format | `B=1` decode | Peak batch / concurrent | Prefill | Speculative (`C=1`) |
-|---|---|---|---|---:|---:|---:|---:|
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4-max` + Golden `5L` + RAM Vision | 55.6 tok/s (NoDraft) | — | — | **189.1 / 176.6 tok/s** (`-1.6% ms/r` vs v5.2, `82.0K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L` + RAM Vision | 72.4 tok/s (NoDraft) | — | — | **226.4 / 232.7 tok/s** (`-1.3% ms/r`, `min_p`: **240.2**, `585.2K` eff KV) |
-| RTX 5080 16 GB (Windows 11, **v5.3**) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L` + RAM Vision | 103.1 tok/s (NoDraft) | — | — | **273.7 / 245.1 tok/s** (`-0.8% ms/r`, `1.19M` eff KV) |
-| RTX 3060 12 GB (Linux, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3-max` + Golden `5L/3L` + RAM Vision | 29.4 tok/s (NoDraft) | — | — | **91.5 / 91.8 tok/s** (`5L`, `119.9K` KV, `min_p` `+1.7%`) / **69.9** (`3L`, `186K` KV) |
-| RTX 3060 12 GB (`8 GB` cap, **v5.3**) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t2-max` + Golden `5L/3L` + RAM Vision | 44.9 tok/s (NoDraft) | — | — | **115.7 / 114.2 tok/s** (`5L`, `95K` KV, `min_p` `+2.3%`) / **97.7** (`3L`, `161K` KV) |
-| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2 t2-ldlq` | 53.0 tok/s (NoDraft) | 1,215.4 tok/s (`DFlash-2 C=8`, `151.9/u`) | 5,285 tok/s (`P=512`) | 403.8 tok/s (`82.3K` KV, `0 B` paging) |
-| RTX 5080 16 GB (Windows 11) | Blackwell (`sm_120`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 69.0 tok/s (NoDraft) | 2,011.9 tok/s (`B=80`) / 700.6 (`DFlash-2 C=4`) | 5,209 tok/s (`P=512`) | 373.3 tok/s (`547.3K` KV) |
-| RTX 3060 12 GB (Linux) | Ampere (`sm_86`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t3` + `DFlash-2 t2-ldlq` | 29.3 tok/s (NoDraft) | 534.4 tok/s (`B=30`) / 267.6 (`DFlash-2 C=4`) | 1,388 tok/s (`P=512`) | 166.7 tok/s (`107.8K` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `FITQ 1.0 t4` + `DFlash-2` | 66.6 tok/s | 1,694.1 tok/s (`DFlash-2 C=64`) | 3,980 tok/s (`W4A8 P=1024`) | 405.4 tok/s (`8.58M` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `W4A8` (`fractional_q4`) + `DFlash-2` | 91.3 tok/s | 2,243.3 tok/s (`B=128`) | 3,980 tok/s (`P=1024`) | 486.4 tok/s (`9.21M` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Muse-Glimmer 1.5 30B` | `BF16` + `DFlash-2` | 34.7 tok/s | 1,482.3 tok/s (`B=64`) | 2,885 tok/s (`P=1024`, 0 `cuBLASLt`) | 217.2 tok/s (`2.87M` KV) |
-| Ampere 80 GB (Linux) | Ampere (`sm_80`) | `Qwen 3.8 Flash-Next` | `FITQ 1.0 4.50 bpw` | 142.0 tok/s (`FMAD`) / 110.7 | 1,736.7 tok/s (`C=32`) | 11,263 tok/s (`4K`, 0 `cuBLASLt`) | 129.0 tok/s (`DSpark`) |
-
-Unified `Muse-Glimmer 1.5 30B` checkpoints (`t4-max`, `t3-max`, `t2-max`, Golden `3L`/`5L` drafters, `vision_t4`): [`pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning`](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning). Full concurrency sweeps, Engine v5.2/v5.3 RTX 5080 and RTX 3060 tables, CUPTI GPU-only numbers, quantization parity, and runtime environment flags are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
-
-## Host gates
-
-Same checks run by [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+Stop the server and wait for the worker to exit.
 
 ```bash
-python3 ci/check_features_sync.py --self-test
-python3 ci/check_features_sync.py
-python3 ci/check_tier2_isolation.py --self-test
-python3 ci/check_tier2_isolation.py --objects
-python3 ci/check_spill_and_regs.py --self-test
-bash ci/test_native.sh
-RUSTFLAGS=-Dwarnings cargo test --workspace --locked
+bash scripts/stop.sh "$server_pid"
+wait "$server_pid"
+unset HDLAB_API_KEY
 ```
 
-## Docs
+## What changed
 
-- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md): hardware test results, concurrency sweeps, and runtime flags
-- [`docs/ENGINE_SPEC_V1.md`](docs/ENGINE_SPEC_V1.md): C ABI, static arena, process isolation, and acceptance gates
-- [`docs/ENGINE_RULES.md`](docs/ENGINE_RULES.md): tier isolation, shared FITQ core, and zero-spill constraints
-- [`docs/API_SPEC.md`](docs/API_SPEC.md): OpenAI HTTP/SSE endpoint and gateway boundary contract
-- [`docs/DSPARK_E1.md`](docs/DSPARK_E1.md): speculative decoding calibration procedure and cost model
-- [`docs/QWEN38_DECODE_GRAPH.md`](docs/QWEN38_DECODE_GRAPH.md): padded decode graph capture and per-kernel audit
+The single-target `75-real` preset uses a 48 KiB FITQ tile budget. The CUDA port splits integer matrix operations into Turing instructions, emulates BF16 matrix operations with FP32 accumulation, and substitutes synchronous copies and warp shuffles for newer GPU instructions. GPU tests cover matrix math, partial copies, attention, KV storage and packed t2 arithmetic.
 
-## License
+Both profiles use CUDA graphs, RHT INT8 KV, host embedding offload and no draft or vision. The t3 configuration reduces concurrency, prefill chunks and reserved memory to fit 11 GB.
 
-[Apache-2.0](LICENSE)
+| Profile | Active requests | Chunk tokens | Guard |
+|---|---:|---:|---:|
+| [t3](configs/2080ti-t3.toml) | 1 | 128 | 128 MiB |
+| [t2](configs/2080ti-t2.toml) | 4 | 512 | 512 MiB |
+
+## Limits
+
+- With the measured t3 allocation, formatted input plus requested maximum output could total **14,144 tokens**. Reserving 4,096 leaves 10,048 for input. Other GPU workloads can reduce available memory.
+- On a repeat of an 8,200-token prompt in the same process, t3 reused zero tokens for unknown reasons. t2 reused 8,192. Both runs hit the 512-token output cap in this cache test.
+- Reasoning can consume the entire output budget and leave the final answer empty. Check for `finish_reason=length`.
+- The 3L and 5L drafts diverged from standalone output even at temperature zero. Leave them disabled.
+
+## Sources and licenses
+
+- [HDLab Lightning](https://github.com/pora1245/hdlab-Lightning) and this fork use [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution and changes.
+- [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) and [pora1245 FITQ weights](https://huggingface.co/pora1245/Muse-Glimmer-1.5-30B-FITQ-Lightning) list Apache-2.0 and the [Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md).
+- The comparison used [llama.cpp](https://github.com/ggml-org/llama.cpp) ([MIT](https://github.com/ggml-org/llama.cpp/blob/master/LICENSE)) with [ISTA-DASLab GGUF weights](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (Apache-2.0).

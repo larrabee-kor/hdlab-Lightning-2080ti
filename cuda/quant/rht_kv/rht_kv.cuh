@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "quant/rht_kv/rht_kv.hpp"
@@ -30,7 +31,7 @@ struct Warp {
             const uint32_t a = bits(values[j]) & 0x7fffffffu;
             if (a > peak) peak = a;
         }
-        const float amax = as_float(__reduce_max_sync(mask(), peak));
+        const float amax = as_float(sm75::reduce_max_masked(mask(), peak));
         if (!finite(amax)) return false;
         const float s = detail::vector_scale(amax);
         if (s == 0.f) return false;

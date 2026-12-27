@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 // Included inside hdlab::fitq10::sm80 after the split-counter helpers.
@@ -225,12 +226,12 @@ __device__ __forceinline__ float rht_block_max(float m, unsigned warp, unsigned 
 __device__ __forceinline__ void rht_block_finish(int sum, float m, unsigned row, unsigned tid,
                                                  unsigned warp, unsigned lane, unsigned nwarps,
                                                  int* sums, RhtRows x) {
-    sum = __reduce_add_sync(0xffffffffu, sum);
+    sum = sm75::reduce_add(sum);
     if (nwarps > 1u) {
         if (!lane) sums[warp] = sum;
         __syncthreads();
         if (tid < 32u) {
-            sum = __reduce_add_sync(0xffffffffu, lane < nwarps ? sums[lane] : 0);
+            sum = sm75::reduce_add(lane < nwarps ? sums[lane] : 0);
             if (!tid) {
                 x.xsum[row] = sum;
                 x.xamax[row] = m;
@@ -287,7 +288,7 @@ __device__ __forceinline__ float rht_warp_amax(float m) {
     // Absolute maxima have unsigned float-bit order. Ignore NaNs
     // like fmaxf, preserving NaN for an entirely NaN warp.
     const unsigned valid = __ballot_sync(0xffffffffu, !isnan(m));
-    const unsigned peak = __reduce_max_sync(0xffffffffu, isnan(m) ? 0u : __float_as_uint(m));
+    const unsigned peak = sm75::reduce_max(isnan(m) ? 0u : __float_as_uint(m));
     return valid ? __uint_as_float(peak) : m;
 }
 __device__ __forceinline__ float4 rht_warp128(float4 a, unsigned lane) {
@@ -349,7 +350,7 @@ struct RhtFive {
     }
     __device__ __forceinline__ void finish(RhtRows out,unsigned row,float m,int sum) {
         const unsigned lane = threadIdx.x%32;
-        sum = __reduce_add_sync(0xffffffffu,sum);
+        sum = sm75::reduce_add(sum);
         if (!lane) sums[threadIdx.x/32] = sum;
         __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -360,7 +361,7 @@ struct RhtFive {
         }
 #else
         if (threadIdx.x < 32) {
-            sum = __reduce_add_sync(0xffffffffu,lane < 5 ? sums[lane] : 0);
+            sum = sm75::reduce_add(lane < 5 ? sums[lane] : 0);
             if (!lane) {
                 out.xamax[row] = m;
                 out.xsum[row] = sum;
@@ -409,7 +410,7 @@ __device__ __forceinline__ void rht_pair(MatrixView x,const uint8_t* signs,RhtRo
     }
 }
 
-__global__ __launch_bounds__(160, hdlab::sm90_relax_blocks(sm120_min_blocks(8)))
+__global__ __launch_bounds__(160, hdlab::sm75_cap_min_blocks(hdlab::sm90_relax_blocks(sm120_min_blocks(8)), 6))
 void rht_reg512_pair_kernel(MatrixView input,const uint8_t* signs,RhtRows x,
                             uint32_t* counters,uint64_t count,const uint32_t* skip) {
     if (skip && *skip) return;
@@ -663,11 +664,11 @@ void rht_reg2048_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
         if constexpr (Stream) {
             // Absolute maxima have nonnegative FP32 encodings. Two warp REDUX
             // operations replace the shuffle trees without changing the scale.
-            const unsigned peak = __reduce_max_sync(0xffffffffu, isnan(m) ? 0u : __float_as_uint(m));
+            const unsigned peak = sm75::reduce_max(isnan(m) ? 0u : __float_as_uint(m));
             if (!lane) maxima[warp] = __uint_as_float(peak);
             __syncthreads();
             const unsigned bits = lane < nwarps ? __float_as_uint(maxima[lane]) : 0u;
-            m = __uint_as_float(__reduce_max_sync(0xffffffffu, bits));
+            m = __uint_as_float(sm75::reduce_max(bits));
         } else {
             m = rht_block_max(m, warp, lane, nwarps, maxima);
         }
@@ -768,11 +769,11 @@ void rht_small_n_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
         for (unsigned q = tid; q < stride4; q += 512u) {
             dst4[q] = q < cols4 ? pack_quant4(y4[q], m, sum) : 0u;
         }
-        sum = __reduce_add_sync(0xffffffffu, sum);
+        sum = sm75::reduce_add(sum);
         if (!lane) sums[tid >> 5] = sum;
         __syncthreads();
         if (tid < 32) {
-            sum = __reduce_add_sync(0xffffffffu, lane < 16 ? sums[lane] : 0);
+            sum = sm75::reduce_add(lane < 16 ? sums[lane] : 0);
             if (!tid) {
                 x.xsum[row] = sum;
                 x.xamax[row] = m;
@@ -812,11 +813,11 @@ void rht_small_n_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
         x.xq[size_t(row) * x.stride + i] = int8_t(v);
         sum += v;
     }
-    sum = __reduce_add_sync(0xffffffff, sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) sums[tid / 32] = sum;
     __syncthreads();
     if (tid < 32) {
-        sum = __reduce_add_sync(0xffffffff, lane < 16 ? sums[lane] : 0);
+        sum = sm75::reduce_add(lane < 16 ? sums[lane] : 0);
         if (!tid) {
             x.xsum[row] = sum;
             x.xamax[row] = m;
@@ -1137,10 +1138,11 @@ void plain8_gemv_k4_kernel(const __grid_constant__ SegTab table, RhtRows x, Spli
 // Each 256-thread group covers all 128 rows and a disjoint range of K64 tiles.
 // One group per CTA joins across grid Y. Two groups join locally.
 __device__ __forceinline__ uint64_t plain8_evict_first() {
-    uint64_t p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p;
+    return sm75::l2_evict_first();
 }
 template<bool Evict>
 __device__ __forceinline__ uint4 plain8_load(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (Evict) {
         uint4 v;
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -1149,6 +1151,10 @@ __device__ __forceinline__ uint4 plain8_load(const uint4* p) {
     } else {
         return __ldcs(p);
     }
+#else
+    (void)Evict;
+    return __ldcs(p);
+#endif
 }
 
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST)
@@ -1291,7 +1297,7 @@ void plain8_gemv_n1_wk2(const __grid_constant__ SegTab table,RhtRows x,const uin
 }
 
 template<bool Atomic>
-__global__ __launch_bounds__(256, 5)
+__global__ __launch_bounds__(256, hdlab::sm75_cap_min_blocks(5, 4))
 void plain8_gemv_n1_sk_atomic(const __grid_constant__ SegTab table, RhtRows x,
                               int* partials, uint32_t* counters, const uint32_t* skip) {
     if (skip && *skip) return;

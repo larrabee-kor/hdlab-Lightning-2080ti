@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #include "quant/fitq10/fitq10_prefill_imma64.cuh"
 
 #if defined(__CUDACC__) && defined(HDLAB_FITQ10_IMMA64_IMPL)
@@ -96,7 +97,7 @@ __global__ __launch_bounds__(128) void pack_tokens(MatrixView input, const __gri
         __syncthreads();
     }
     if (width + tid < rows.stride) dst[width + tid] = 0;
-    sum = __reduce_add_sync(0xffffffffu, sum);
+    sum = sm75::reduce_add(sum);
     if (!(tid % 32)) tile.sums[tid / 32] = sum;
     __syncthreads();
     if (!tid) {
@@ -497,10 +498,10 @@ __device__ __forceinline__ void product(TileT& s, const uint8_t* w_base, unsigne
     // Commit empty groups during drain, including K=1, so a three-stage
     // consumer can always wait for all but the newest group.
     load_stage(0u, 0u);
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    sm75::cp_commit();
     if constexpr (Stages == 3u) {
         if (1u < end) load_stage(1u, 1u);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     }
 
     uint2 coarse{};
@@ -512,16 +513,16 @@ __device__ __forceinline__ void product(TileT& s, const uint8_t* w_base, unsigne
             ? (cur_st == 0 ? Stages - 1 : cur_st - 1)
             : Stages == 2 ? 1u - cur_st : (cur_st == 0 ? 2u : cur_st - 1u);
         if constexpr (Stages == 3u) {
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            sm75::cp_wait<1>();
             __syncthreads();
             if (k + 2u < end) load_stage(next_st, k + 2u);
         } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
             __syncthreads();
             if (k + 1u < end) load_stage(next_st, k + 1u);
         }
 
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
 #if HDLAB_FAST_FMAD
         if constexpr (Interleave) {
             static_assert(C == Code::t4);
@@ -1102,14 +1103,14 @@ __device__ __forceinline__ void down_product(Tile& s, unsigned end, unsigned n_r
 #pragma unroll
     for (unsigned i = 0; i < Stages - 1; ++i) {
         if (i < end) load(i, i);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     }
     unsigned cur = 0;
     for (unsigned k = 0; k < end; ++k) {
-        asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2) : "memory");
+        sm75::cp_wait<Stages - 2>();
         __syncthreads();
         if (k + Stages - 1 < end) load(cur ? cur - 1 : Stages - 1, k + Stages - 1);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
         Frag lo[2], hi[2];
 #pragma unroll
         for (unsigned a = 0; a < 2; ++a) {

@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 // Permute whole K16 packets within a row. Each MMA lane t needs
@@ -29,9 +30,13 @@ __global__ void unpack_dense_u8_kernel(const __grid_constant__ SegTab table, uin
     // Keep the four words that one MMA lane consumes together. The old
     // planar layout used a warp transpose here and LDSM.x4 to undo it.
     auto store = [](Frag v, uint4* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
                      :: "l"(out), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w),
                         "l"(l2_evict_first_policy()) : "memory");
+#else
+        *out = make_uint4(v.x, v.y, v.z, v.w);
+#endif
     };
     auto decode = [&]<Code C>() {
         constexpr unsigned W = tile_words(C);
@@ -49,7 +54,7 @@ __global__ void unpack_dense_u8_kernel(const __grid_constant__ SegTab table, uin
                         cp_async16(banks[st] + 4 * i, src + st * (32 * W * 4) + i * 16);
                     }
                 }
-                asm volatile("cp.async.commit_group;" ::: "memory");
+                sm75::cp_commit();
             }
         }
 #pragma unroll 1
@@ -62,8 +67,8 @@ __global__ void unpack_dense_u8_kernel(const __grid_constant__ SegTab table, uin
                 hi = {even.z, odd.z, even.w, odd.w};
             } else {
                 // Let the second group run during the first decode and stores.
-                if (!st) asm volatile("cp.async.wait_group 1;" ::: "memory");
-                else asm volatile("cp.async.wait_group 0;" ::: "memory");
+                if (!st) sm75::cp_wait<1>();
+                else sm75::cp_wait<0>();
                 __syncthreads();
                 prefill::packet_fragments<C>(banks[st], lane, j, fine, coarse, lo, hi);
             }
@@ -108,9 +113,7 @@ static_assert(sizeof(PrefillU8Storage<4>) == 64 * 1024);
 template<bool OutBf16>
 __device__ __forceinline__ void store_dense4(uint8_t* dst, unsigned i, float4 v) {
     if constexpr (OutBf16) {
-        uint2 p;
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p.x) : "f"(v.y), "f"(v.x));
-        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(p.y) : "f"(v.w), "f"(v.z));
+        const uint2 p = {sm75::pack_bf16x2(v.x, v.y), sm75::pack_bf16x2(v.z, v.w)};
         __stcs(reinterpret_cast<uint2*>(dst) + i, p);
     } else store_prefill(reinterpret_cast<float4*>(dst) + i, v);
 }
@@ -154,16 +157,16 @@ void dense_u8s8_imma128_kernel(const __grid_constant__ SegTab table, RhtRows x,
 #pragma unroll
     for (unsigned i = 0; i < Stages - 1; ++i) {
         if (i < kt) load(i, i);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     }
     Acc d[B][A]{};
     unsigned cur = 0;
     for (unsigned k = 0; k < kt; ++k) {
         // Keep Stages - 1 committed groups even on short K and during drain.
-        asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2) : "memory");
+        sm75::cp_wait<Stages - 2>();
         __syncthreads();
         if (k + Stages - 1 < kt) load(cur ? cur - 1 : Stages - 1, k + Stages - 1);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
         const auto& p = s.pipe[cur];
         // A is lane-major after unpack. B is linear K64, with one K16
         // packet per lane and eight rows per N8 tile.
@@ -391,10 +394,7 @@ __device__ __forceinline__ void t3_fragments(const uint4* packets, unsigned lane
 // Bias U8 weights by -128 for signed IMMA, then restore the integer dot before rounding.
 __device__ __forceinline__ void mma_t3(Acc& d, Frag a, uint32_t b0, uint32_t b1) {
     constexpr uint32_t bias = 0x80808080u;
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
-                 : "r"(a.x ^ bias), "r"(a.y ^ bias), "r"(a.z ^ bias), "r"(a.w ^ bias), "r"(b0), "r"(b1));
+    sm75::mma_s8s8_m16n8k32(d.x, d.y, d.z, d.w, a.x ^ bias, a.y ^ bias, a.z ^ bias, a.w ^ bias, b0, b1);
 }
 
 // Both loaders feed the same 2x2 warp tile, scale, rotation and store.
@@ -460,16 +460,16 @@ __device__ __forceinline__ void dense_imma_2x2(const SegTab& table, RhtRows x,
 #pragma unroll
     for (unsigned i = 0; i < Stages - 1; ++i) {
         if (i < kt) load(i, i);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     }
     Acc d[B][A]{};
     unsigned cur = 0;
     for (unsigned k = 0; k < kt; ++k) {
         // Keep Stages - 1 committed groups even on short K and during drain.
-        asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2) : "memory");
+        sm75::cp_wait<Stages - 2>();
         __syncthreads();
         if (k + Stages - 1 < kt) load(cur ? cur - 1 : Stages - 1, k + Stages - 1);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
         const auto& p = s.pipe[cur];
         const auto* base = p.b + b_off;
         if constexpr (Direct) {

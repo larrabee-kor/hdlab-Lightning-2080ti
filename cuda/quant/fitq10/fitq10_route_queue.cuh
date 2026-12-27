@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #include "quant/fitq10/fitq10_prefill_imma64.cuh"
 
@@ -168,13 +169,13 @@ __global__ void group_routes(const Route* routes,unsigned slots,Queue* queue,
 #if HDLAB_FAST_FMAD
     if constexpr (Parallel && T == 32) {
         if (active && !warp) {
-            const unsigned count = __reduce_add_sync(0xffffffffu,lane < experts/32 ? live[lane] : 0u);
+            const unsigned count = sm75::reduce_add(lane < experts/32 ? live[lane] : 0u);
             if (!lane) *active = count;
         }
     }
 #endif
     prefix -= own;
-    prefix += __reduce_add_sync(0xffffffffu,lane < warp ? totals[lane & 15u] : 0u);
+    prefix += sm75::reduce_add(lane < warp ? totals[lane & 15u] : 0u);
     const unsigned base = prefix & 65535u;
     unsigned job = prefix >> 16;
     unsigned total_jobs = job + ((n+span-1)/span);
@@ -420,12 +421,12 @@ __global__ void group_decode_routes(const Route* routes,unsigned slots,Queue* qu
     }
     if (lane == 31) totals[warp] = p;
     __syncthreads();
-    const unsigned base = p-n + __reduce_add_sync(0xffffffffu,lane < warp ? totals[lane & 15u] : 0u);
+    const unsigned base = p-n + sm75::reduce_add(lane < warp ? totals[lane & 15u] : 0u);
     if (id < experts) starts[id] = base;
     if (warp == 0) {
 #if HDLAB_FAST_FMAD
         if (active) {
-            const unsigned count = __reduce_add_sync(0xffffffffu,lane < experts/32 ? votes[lane] : 0u);
+            const unsigned count = sm75::reduce_add(lane < experts/32 ? votes[lane] : 0u);
             if (!lane) *active = count;
         }
 #endif

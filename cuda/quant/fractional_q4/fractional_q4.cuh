@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "quant/fractional_q4/fractional_q4.hpp"
@@ -71,10 +72,7 @@ __device__ __forceinline__ float fp16_bits_to_f32(uint16_t bits) {
 }
 
 __device__ __forceinline__ void cp_async_16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                 :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dst))),
-                    "l"(src)
-                 : "memory");
+    sm75::cp_async16(dst, src);
 }
 
 __device__ __forceinline__ void ldmatrix_x4(uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3, const void* ptr) {
@@ -642,7 +640,7 @@ void fq4_w4a8_imma_v2_kernel(const uint8_t* __restrict__ packed,
             if (gn < N) cp_async_16(dst, packed + size_t(gn) * stride_pk + (k_off >> 1) + b_col);
             else *reinterpret_cast<uint4*>(dst) = uint4{0u, 0u, 0u, 0u};
         }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        sm75::cp_commit();
     };
 
     float acc_f[WT_M][WT_N][4] = {};
@@ -651,9 +649,9 @@ void fq4_w4a8_imma_v2_kernel(const uint8_t* __restrict__ packed,
     for (uint32_t step = 0; step < total_steps; ++step) {
         if (step + 1u < total_steps) {
             issue_load(step + 1u);
-            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            sm75::cp_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            sm75::cp_wait<0>();
         }
         __syncthreads();
         const uint32_t buf = step & 1u;
@@ -690,9 +688,7 @@ void fq4_w4a8_imma_v2_kernel(const uint8_t* __restrict__ packed,
                 #pragma unroll
                 for (uint32_t mt = 0; mt < WT_M; ++mt) {
                     int32_t* d = acc_i[mt][nt];
-                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-                        : "r"(af[mt][0]), "r"(af[mt][1]), "r"(af[mt][2]), "r"(af[mt][3]), "r"(b0), "r"(b1));
+                    sm75::mma_s8s8_m16n8k32(d[0], d[1], d[2], d[3], af[mt][0], af[mt][1], af[mt][2], af[mt][3], b0, b1);
                 }
             }
         }
@@ -759,10 +755,7 @@ __device__ __forceinline__ void fq4_fold_group(float4& f, int4 d, float xs0, flo
 }
 
 __device__ __forceinline__ void fq4_mma_s8(int4& d, uint4 a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                 : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    sm75::mma_s8s8_m16n8k32(d.x, d.y, d.z, d.w, a.x, a.y, a.z, a.w, b0, b1);
 }
 
 template<class OutT>
@@ -977,10 +970,10 @@ __device__ __forceinline__ void imma128_tile(const uint8_t* __restrict__ packed,
     #pragma unroll
     for (unsigned s = 0; s < STAGES - 1; ++s) {
         issue(s, s);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     }
     auto wait_oldest = [] {
-        asm volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2) : "memory");
+        sm75::cp_wait<STAGES - 2>();
     };
     wait_oldest();
     unpack(0, 0);
@@ -1007,7 +1000,7 @@ __device__ __forceinline__ void imma128_tile(const uint8_t* __restrict__ packed,
             const uint32_t ahead = g * 4 + sk + STAGES - 1;
             if (ahead < groups * 4) issue(cur ? cur - 1 : STAGES - 1, ahead);
             // Empty commits preserve the wait distance during drain.
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            sm75::cp_commit();
 
             const uint32_t next = cur + 1 == STAGES ? 0 : cur + 1;
             const auto* a = pipe[cur].a;
@@ -1213,11 +1206,7 @@ __device__ __forceinline__ void fq4_imma_stream_tile_n8(
                 const uint32_t a2 = m0_ok ? __ldg(reinterpret_cast<const uint32_t*>(x0_row + ks + 16u)) : 0u;
                 const uint32_t a1 = m1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + ks)) : 0u;
                 const uint32_t a3 = m1_ok ? __ldg(reinterpret_cast<const uint32_t*>(x1_row + ks + 16u)) : 0u;
-                asm volatile(
-                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                    : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                sm75::mma_s8s8_m16n8k32(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
             }
         }
         const float xs0 = m0_ok ? float(__ldg(gs0_row + g)) : 0.0f;
@@ -1405,13 +1394,16 @@ union StreamScratch {
 };
 
 __device__ __forceinline__ uint4 stream_weight(const uint4* p) {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint64_t policy = sm75::l2_evict_first();
     uint4 v;
     asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p), "l"(policy));
     return v;
+#else
+    return __ldg(p);
+#endif
 }
 
 // XOR the vector index within a row. Both the 16-byte stores and the
@@ -1444,7 +1436,7 @@ __device__ __forceinline__ float4 stream_product(
     auto stage_x = [&](unsigned stage, unsigned g) {
         if (xr < Rows)
             cp_async_16(tile.x[stage] + xr * 16 + (xv ^ ((xr % 4) * 2)), xp + g * 16);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
 
     // Prime the register pipeline. Dispatch guarantees at least WK groups.
@@ -1467,7 +1459,7 @@ __device__ __forceinline__ float4 stream_product(
             if constexpr (!DeferHi) hi = stream_weight(weights + ahead * 8 + 4);
         }
         wp[wi] = cur_lo;
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        sm75::cp_wait<0>();
         __syncthreads();
 
         const unsigned stage = (base / WK) % 2;
@@ -1637,7 +1629,7 @@ __device__ __forceinline__ Stream32Pair stream32_product(
                         src + g * GROUP_SIZE + h * 128 + v * 16);
         }
         cp_async_16(tile.w[h] + wi, weights + g * 8 + h * 4);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
 
     Stream32Pair sum[4 / WK]{};
@@ -1646,7 +1638,7 @@ __device__ __forceinline__ Stream32Pair stream32_product(
         int4 d0{}, d1{};
         #pragma unroll
         for (unsigned h = 0; h < 2; ++h) {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
             // Publish this half and retire reads of the other half. Each
             // team has its own barrier so a short last round needs no padding.
             asm volatile("barrier.sync %0, %1;" :: "r"(team + 1), "n"(Threads) : "memory");

@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #include "quant/fitq10/fitq10_rht.cuh"
 #include <type_traits>
@@ -111,11 +112,11 @@ __global__ __launch_bounds__(Shape::hidden/8, (Shape::hidden <= 4096 ? 4 : 2)) v
     int sum = 0;
     words[dst] = rht_pack4(a,m,sum);
     words[dst+step] = rht_pack4(b,m,sum);
-    sum = __reduce_add_sync(0xffffffffu,sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) sums[warp] = sum;
     __syncthreads();
     if (!warp) {
-        sum = __reduce_add_sync(0xffffffffu,lane < warps ? sums[lane] : 0);
+        sum = sm75::reduce_add(lane < warps ? sums[lane] : 0);
         if (!lane) {
             out.xamax[row] = m;
             out.xsum[row] = sum;
@@ -148,11 +149,11 @@ __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* ta
         auto* dst4 = reinterpret_cast<uint32_t*>(out.xq + uint64_t(token) * out.stride);
         __stcs(dst4 + tid, rht_pack4(v0, m, sum));
         if (K + tid < out.stride) out.xq[uint64_t(token) * out.stride + K + tid] = 0;
-        sum = __reduce_add_sync(0xffffffffu, sum);
+        sum = sm75::reduce_add(sum);
         if (!lane) sums[warp] = sum;
         __syncthreads();
         if (!warp) {
-            sum = __reduce_add_sync(0xffffffffu, lane < 5 ? sums[lane] : 0);
+            sum = sm75::reduce_add(lane < 5 ? sums[lane] : 0);
             if (!lane) {
                 out.xamax[token] = m;
                 out.xsum[token] = sum;
@@ -184,11 +185,11 @@ __device__ __forceinline__ void quantize_entry(MatrixView x,const ExpertDesc* ta
         __stcs(dst4 + base4 + 64u + lane, rht_pack4(v2, m, sum));
         __stcs(dst4 + base4 + 96u + lane, rht_pack4(v3, m, sum));
         if (K + tid < out.stride) out.xq[uint64_t(token) * out.stride + K + tid] = 0;
-        sum = __reduce_add_sync(0xffffffffu, sum);
+        sum = sm75::reduce_add(sum);
         if (!lane) sums[warp] = sum;
         __syncthreads();
         if (!warp) {
-            sum = __reduce_add_sync(0xffffffffu, lane < 5 ? sums[lane] : 0);
+            sum = sm75::reduce_add(lane < 5 ? sums[lane] : 0);
             if (!lane) {
                 out.xamax[token] = m;
                 out.xsum[token] = sum;

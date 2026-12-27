@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #include <bit>
 #include "core/platform_os.hpp"
 #ifdef _WIN32
@@ -2546,8 +2547,8 @@ StatusC Driver::probe(const OpenC& o, GroupC& g, ProbeC& out) {
     cudaDeviceProp prop{};
     if (!cuda_ok(cudaGetDeviceProperties(&prop, impl_->device))) return abi::status(2, "cudaGetDeviceProperties failed");
     const auto sm = std::to_string(prop.major) + "." + std::to_string(prop.minor);
-    if (prop.major < 8)
-        return abi::status(2, ("muse_glimmer15 requires NVIDIA Ampere (SM 8.0) or newer (detected SM " + sm + ")").c_str());
+    if (prop.major < 7 || (prop.major == 7 && prop.minor < 5))
+        return abi::status(2, ("muse_glimmer15 requires NVIDIA Turing (SM 7.5) or newer (detected SM " + sm + ")").c_str());
     impl_->sms = unsigned(prop.multiProcessorCount);
     const char* gqa = std::getenv("HDLAB_RHT_GQA_ATTN");
     impl_->rht_gqa = gqa && std::strcmp(gqa, "1") == 0;

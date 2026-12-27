@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "quant/common/epilogues.hpp"
@@ -137,10 +138,10 @@ __device__ __forceinline__ void rht_exchange(float4& lo, float4& hi, float4* sta
 // the zero padding in the final warp reduction.
 __device__ __forceinline__ float rht_decode_max(float m, float* maxima, unsigned warps) {
     const unsigned lane = threadIdx.x & 31u;
-    const unsigned bits = __reduce_max_sync(0xffffffffu, m >= 0.f ? __float_as_uint(m) : 0u);
+    const unsigned bits = sm75::reduce_max(m >= 0.f ? __float_as_uint(m) : 0u);
     if (!lane) maxima[threadIdx.x >> 5] = __uint_as_float(bits);
     __syncthreads();
-    return __uint_as_float(__reduce_max_sync(0xffffffffu, lane < warps ? __float_as_uint(maxima[lane]) : 0u));
+    return __uint_as_float(sm75::reduce_max(lane < warps ? __float_as_uint(maxima[lane]) : 0u));
 }
 #endif
 
@@ -215,8 +216,7 @@ HDLAB_HD T2Pair t2_pair(const uint32_t* tile, unsigned j) {
 
 #ifdef __CUDACC__
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                 :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
+    sm75::cp_async16(dst, src);
 }
 
 // Streaming is an eviction hint. Keep intermediate gate values on normal stores.
@@ -226,22 +226,14 @@ __device__ __forceinline__ void store_prefill(float4* dst, float4 v) {
 }
 
 __device__ __forceinline__ void mma_u8s8(Acc& d, Frag a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    sm75::mma_u8s8_m16n8k32(d.x, d.y, d.z, d.w, a.x, a.y, a.z, a.w, b0, b1);
 }
 __device__ __forceinline__ void mma_u4u4(Acc& d, Frag a, uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k64.row.col.s32.u4.u4.s32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+r"(d.x), "+r"(d.y), "+r"(d.z), "+r"(d.w)
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    sm75::mma_u4u4_m16n8k64(d.x, d.y, d.z, d.w, a.x, a.y, a.z, a.w, b0, b1);
 }
 
 __device__ __forceinline__ uint64_t l2_evict_first_policy() {
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
+    return sm75::l2_evict_first();
 }
 
 __device__ __forceinline__ void stream16_policy(void* dst, const void* src, uint64_t policy) {
@@ -252,9 +244,13 @@ __device__ __forceinline__ void stream16_policy(void* dst, const void* src, uint
     (void)policy;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
                  :: "r"(addr), "l"(src) : "memory");
-#else
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(addr), "l"(src), "l"(policy) : "memory");
+#else
+    (void)addr;
+    (void)policy;
+    sm75::cp_async16(dst, src);
 #endif
 }
 

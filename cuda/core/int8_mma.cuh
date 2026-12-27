@@ -1,6 +1,8 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #ifdef __CUDACC__
 #include <cuda_bf16.h>
+#include "sm80_common.hpp"
 namespace hdlab::row8 {
 __device__ __forceinline__ float4 unpack(unsigned v) {
     // Place biased bytes in the low mantissa of 2^23, then remove both biases.
@@ -17,15 +19,12 @@ __device__ __forceinline__ void pairs(unsigned v,unsigned& a,unsigned& b) {
     unsigned lo=__shfl_sync(0xffffffff,v,l/2,4);
     unsigned hi=__shfl_sync(0xffffffff,v,2+l/2,4);
     float4 x=unpack(__byte_perm(lo,hi,(l&1) ? 0x7632 : 0x5410));
-    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(a) : "f"(x.y),"f"(x.x));
-    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(b) : "f"(x.w),"f"(x.z));
+    a = sm75::pack_bf16x2(x.x, x.y);
+    b = sm75::pack_bf16x2(x.z, x.w);
 }
 __device__ __forceinline__ void mma_m16n8k32_s8(int (&d)[4],unsigned a,unsigned b,unsigned c,
         unsigned e,unsigned x,unsigned y) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+r"(d[0]),"+r"(d[1]),"+r"(d[2]),"+r"(d[3])
-        : "r"(a),"r"(b),"r"(c),"r"(e),"r"(x),"r"(y));
+    sm75::mma_s8s8_m16n8k32(d[0], d[1], d[2], d[3], a, b, c, e, x, y);
 }
 __device__ __forceinline__ float warp_peak(float x) {
     #pragma unroll

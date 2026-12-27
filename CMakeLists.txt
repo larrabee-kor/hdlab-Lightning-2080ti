@@ -1,3 +1,4 @@
+# Modified for the RTX 2080 Ti (sm_75) port.
 cmake_minimum_required(VERSION 3.21)
 project(hdlab_lightning LANGUAGES C CXX)
 
@@ -13,9 +14,21 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
 set(CMAKE_CUDA_ARCHITECTURES 80-real CACHE STRING "Supported device code")
 # Keep the native build SASS-only even when given numeric architecture IDs.
-list(TRANSFORM CMAKE_CUDA_ARCHITECTURES REPLACE "^(80|86|87|89|90|100|103|120|121)$" "\\1-real")
-if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^((80|86|87|89|90|100|103|120|121)-(real|virtual))(;((80|86|87|89|90|100|103|120|121)-(real|virtual)))*$")
-  message(FATAL_ERROR "Expected 80, 86, 87, 89, 90, 100, 103, 120 or 121 with optional -real or -virtual suffix")
+list(TRANSFORM CMAKE_CUDA_ARCHITECTURES REPLACE "^(75|80|86|87|89|90|100|103|120|121)$" "\\1-real")
+if(NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^((75|80|86|87|89|90|100|103|120|121)-(real|virtual))(;((75|80|86|87|89|90|100|103|120|121)-(real|virtual)))*$")
+  message(FATAL_ERROR "Expected 75, 80, 86, 87, 89, 90, 100, 103, 120 or 121 with optional -real or -virtual suffix")
+endif()
+# sm_75 is supported only as the single exact Turing target (numeric 75 is
+# normalized to 75-real above); 75-virtual and lists mixing 75 with other
+# architectures are rejected because the 48 KiB FITQ tile budget is tied to
+# that one target.
+if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "75-real" AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-(real|virtual))?(;|$)")
+  message(FATAL_ERROR "sm_75 must be the only CUDA target (75 or 75-real); got '${CMAKE_CUDA_ARCHITECTURES}'")
+endif()
+# Turing (sm_75) caps shared memory at 64 KiB per block: use the 48 KiB FITQ
+# tile budget for both registration and launch in a 75-only build.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "75-real")
+  add_compile_definitions(HDLAB_FITQ10_SMALL_SMEM=1)
 endif()
 option(HDLAB_ENABLE_MODEL_QWEN38 "Build model_qwen38_fn" ON)
 option(HDLAB_ENABLE_MODEL_QWEN4_35B "Build model_qwen4_35b" ON)

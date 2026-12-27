@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "core/bf16_gemv.cuh"
@@ -82,7 +83,8 @@ __device__ __forceinline__ uint4 load_weight(const uint4* p) {
 // Keep two independent loads in flight. The single-row path budgets
 // registers for 12 CTAs so the larger grid can improve occupancy.
 template<uint32_t M_BATCH, uint32_t ROWS_PER_WARP, class OutT, uint32_t WARPS = 4>
-static __global__ __launch_bounds__(WARPS * 32, (M_BATCH == 1u && ROWS_PER_WARP == 1u ? 12 : 8))
+static __global__ __launch_bounds__(WARPS * 32,
+    hdlab::sm75_cap_min_blocks((M_BATCH == 1u && ROWS_PER_WARP == 1u ? 12u : 8u), 1024u / (WARPS * 32u)))
 void bf16_gemv_vec_kernel(const __nv_bfloat16* __restrict__ w,
                           const __nv_bfloat16* __restrict__ x,
                           OutT* __restrict__ out,

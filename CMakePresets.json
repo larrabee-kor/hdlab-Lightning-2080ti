@@ -25,6 +25,28 @@
       }
     },
     {
+      "name": "sm75",
+      "description": "Modified for RTX 2080 Ti (Turing, sm_75)",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real",
+        "HDLAB_WITH_CUDA": "ON",
+        "HDLAB_FAST_FMAD": "ON",
+        "HDLAB_ENABLE_MODEL_QWEN38": "OFF",
+        "HDLAB_ENABLE_MODEL_QWEN4_35B": "OFF",
+        "HDLAB_ENABLE_MODEL_GLM53": "OFF",
+        "HDLAB_ENABLE_MODEL_DEEPSEEK_V41": "OFF",
+        "HDLAB_ENABLE_MODEL_MUSE_GLIMMER15": "ON",
+        "HDLAB_ENABLE_MODEL_GEMMA4": "OFF",
+        "HDLAB_ENABLE_QUANT_FITQ10": "ON",
+        "HDLAB_ENABLE_QUANT_GGUF": "OFF",
+        "HDLAB_ENABLE_VISION": "OFF",
+        "HDLAB_ENABLE_DRAFTER": "OFF"
+      }
+    },
+    {
       "name": "host",
       "inherits": "sm80",
       "cacheVariables": {
@@ -47,6 +69,10 @@
       "configurePreset": "sm80"
     },
     {
+      "name": "sm75",
+      "configurePreset": "sm75"
+    },
+    {
       "name": "host",
       "configurePreset": "host"
     },
@@ -59,6 +85,16 @@
     {
       "name": "sm80",
       "configurePreset": "sm80",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "sm75",
+      "configurePreset": "sm75",
       "output": {
         "outputOnFailure": true
       },

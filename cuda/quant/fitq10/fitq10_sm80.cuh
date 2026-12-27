@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "quant/fitq10/fitq10_device.cuh"
@@ -438,11 +439,10 @@ __device__ __forceinline__ void prefetch(Stage<T>& s, const Sm80Weight& w, unsig
         if (row < x.rows) {
             const auto* base = Routed ? gathered : x.xq + uint64_t(x.source(row)) * x.stride;
             const auto* p = base + k * 64 + offset;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                         :: "r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(p) : "memory");
+            sm75::cp_async16(dst, p);
         } else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    sm75::cp_commit();
 }
 
 template<Code C>
@@ -495,14 +495,14 @@ __device__ __forceinline__ void accumulate(Stage<T>& s, const Sm80Weight& w,
         if constexpr (Dense64) {
             // Only k is in flight. This barrier both publishes k and
             // retires k-1 before k+1 overwrites that same buffer.
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
             __syncthreads();
             if (k + 1 < end) prefetch<C, Routed, Vector, T, false>(s, w, block, x, token, k + 1, gathered);
         } else {
             if (k + 1 < end) {
                 prefetch<C, Routed, Vector, T, true>(s, w, block, x, token, k + 1, gathered, policy);
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
-            } else asm volatile("cp.async.wait_group 0;" ::: "memory");
+                sm75::cp_wait<1>();
+            } else sm75::cp_wait<0>();
             __syncthreads();
         }
         const auto* tile = reinterpret_cast<const uint8_t*>(

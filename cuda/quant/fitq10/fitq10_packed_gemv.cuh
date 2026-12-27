@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 // Included inside hdlab::fitq10::sm80 after fitq10_plain8_gemv.cuh.
@@ -31,11 +32,10 @@ __device__ __forceinline__ void packed_fetch(PackedBank<C, N>& bank, const Sm80W
     if (tid < 4 * N) {
         const unsigned t = tid >> 2, sub = tid & 3u;
         const unsigned row = t < x.rows ? t : 0u;
-        const uint32_t dst_addr = __cvta_generic_to_shared(bank.x[t] + 4 * sub);
         const void* src_x = x.xq + uint64_t(row) * x.stride + k * 64 + sub * 16;
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst_addr), "l"(src_x) : "memory");
+        sm75::cp_async16(bank.x[t] + 4 * sub, src_x);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    sm75::cp_commit();
 }
 
 template<unsigned P>
@@ -125,8 +125,8 @@ void packed_gemv_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK 
         unsigned cur = 0, refill = 2;
 #pragma unroll 1
         for (unsigned k = begin; k < end; ++k) {
-            if (k + 1u < end) asm volatile("cp.async.wait_group 1;" ::: "memory");
-            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            if (k + 1u < end) sm75::cp_wait<1>();
+            else sm75::cp_wait<0>();
             __syncthreads();
             if (k + 2u < end) packed_fetch<C, N, Threads>(stage.bank[refill], w, chunk, x, k + 2u, policy);
             consume(stage.bank[cur]);
@@ -135,7 +135,7 @@ void packed_gemv_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK 
         }
     } else if (begin < end) {
         packed_fetch<C, N, Threads>(stage.bank[0], w, chunk, x, begin, policy);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        sm75::cp_wait<0>();
         __syncthreads();
         consume(stage.bank[0]);
     }

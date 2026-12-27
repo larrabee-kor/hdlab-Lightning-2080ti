@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #include "quant/fitq10/fitq10_sm80.cuh"
 #if HDLAB_FAST_FMAD && !defined(HDLAB_QWEN38_SCALED_TEST) && defined(__CUDACC__)
 #include "fitq10_prequant.cuh"
@@ -607,11 +608,11 @@ void rht_reg_tile_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
 __device__ __forceinline__ void rht_finish_n1(RhtRows x, int sum, float m, int* sums) {
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned warps = blockDim.x >> 5;
-    sum = __reduce_add_sync(0xffffffffu, sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) sums[warp] = sum;
     __syncthreads();
     if (!warp) {
-        sum = __reduce_add_sync(0xffffffffu, lane < warps ? sums[lane] : 0);
+        sum = sm75::reduce_add(lane < warps ? sums[lane] : 0);
         if (!lane) {
             x.xsum[0] = sum;
             x.xamax[0] = m;
@@ -621,7 +622,7 @@ __device__ __forceinline__ void rht_finish_n1(RhtRows x, int sum, float m, int* 
 
 // One warp per 128 columns, at most three independent rotations per warp.
 // The loader includes 1/sqrt(rot_in) in the dequantization scale.
-__global__ __launch_bounds__(768, 2)
+__global__ __launch_bounds__(768, hdlab::sm75_cap_min_blocks(2, 1))
 void rht_reg128_n1_fused_kernel(MatrixView input, const __grid_constant__ Sm80Weight w,
                                 RhtRows x, uint32_t* counters, uint64_t count, const uint32_t* skip) {
     if (skip && *skip) return;
@@ -769,7 +770,7 @@ void rht_quantize(RhtRows rows, unsigned K, const float* rotated,
         if (k < rows.stride) rows.xq[off] = int8_t(v);
         sum += v;
     }
-    sum = __reduce_add_sync(0xffffffff, sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) atomicAdd(rows.xsum + row, sum);
 }
 
@@ -1011,11 +1012,10 @@ __device__ __forceinline__ void dense_accumulate(Stage<T>& s, const Sm80Weight& 
             auto* b = activation(k, tid / 4) + (tid % 4) * 4;
             if (row < x.rows) {
                 const auto* p = x.xq + uint64_t(row) * x.stride + k * 64 + (tid % 4) * 16;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                             :: "r"(uint32_t(__cvta_generic_to_shared(b))), "l"(p) : "memory");
+                sm75::cp_async16(b, p);
             } else *reinterpret_cast<uint4*>(b) = make_uint4(0, 0, 0, 0);
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
     load(begin);
     if constexpr (use_3stage) {
@@ -1025,22 +1025,22 @@ __device__ __forceinline__ void dense_accumulate(Stage<T>& s, const Sm80Weight& 
         if constexpr (use_3stage) {
             if (k + 2 < end) {
                 load(k + 2);
-                asm volatile("cp.async.wait_group 2;" ::: "memory");
+                sm75::cp_wait<2>();
             } else if (k + 1 < end) {
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
-            } else asm volatile("cp.async.wait_group 0;" ::: "memory");
+                sm75::cp_wait<1>();
+            } else sm75::cp_wait<0>();
             __syncthreads();
         } else if constexpr (T >= 32) {
             // One barrier both publishes k and retires k-1. Issue the
             // next stage before the unrolled MMA work on this one.
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
             __syncthreads();
             if (k + 1 < end) load(k + 1);
         } else {
             if (k + 1 < end) {
                 load(k + 1);
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
-            } else asm volatile("cp.async.wait_group 0;" ::: "memory");
+                sm75::cp_wait<1>();
+            } else sm75::cp_wait<0>();
             __syncthreads();
         }
         const auto* tile = weights(k) + lane * stride_u32(W);
@@ -1366,18 +1366,16 @@ void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK s
         if (x_src) {
             auto* b = s.pipe.x[st][x_row] + x_col4;
             const auto* src = x_src + uint64_t(k) * 64u;
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                         :: "r"(uint32_t(__cvta_generic_to_shared(b))), "l"(src) : "memory");
+            sm75::cp_async16(b, src);
         }
         if constexpr (T == 128u) {
             if (x_upper) {
                 auto* b = s.pipe.x[st][x_row + 64u] + x_col4;
                 const auto* src = x_upper + uint64_t(k) * 64u;
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
-                             :: "r"(uint32_t(__cvta_generic_to_shared(b))), "l"(src) : "memory");
+                sm75::cp_async16(b, src);
             }
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
 
     Acc d[T / 8u][J]{};
@@ -1386,8 +1384,8 @@ void dense_fast_kernel(const __grid_constant__ SegTab table, RhtRows x, SplitK s
         if (begin + 1u < end) load_stage(1u, begin + 1u);
         unsigned cur_st = 0u, next_st = 2u;
         for (unsigned k = begin; k < end; ++k) {
-            if (k + 1u < end) asm volatile("cp.async.wait_group 1;" ::: "memory");
-            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            if (k + 1u < end) sm75::cp_wait<1>();
+            else sm75::cp_wait<0>();
             __syncthreads();
             if (k + 2u < end) load_stage(next_st, k + 2u);
 

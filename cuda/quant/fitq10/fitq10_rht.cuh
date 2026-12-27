@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #include "hdlab/quant_ops.hpp"
 #include "quant/fitq10/fitq10_device.cuh"
@@ -48,11 +49,11 @@ __device__ __forceinline__ void rht_prenorm_row(float4* stage, unsigned K, unsig
     auto* dst = reinterpret_cast<uint32_t*>(x.xq + size_t(row) * x.stride);
     int sum = 0;
     for (unsigned i = t; i < K / 4; i += Threads) dst[i] = rht_pack4(stage[i], m, sum);
-    sum = __reduce_add_sync(0xffffffffu, sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) sums[t / 32] = sum;
     __syncthreads();
     if (t < 32) {
-        sum = __reduce_add_sync(0xffffffffu, t < warps ? sums[t] : 0);
+        sum = sm75::reduce_add(t < warps ? sums[t] : 0);
         if (!t) {
             x.xamax[row] = m;
             x.xsum[row] = sum;
@@ -142,7 +143,7 @@ void rht_down_1warp_kernel(MatrixView x,const ExpertDesc* table,const Route* rou
     for (unsigned c = 0; c < chunks; ++c)
         __stcs(dst4+c*32u+lane,rht_pack4(v[c],m,sum));
     for (unsigned i = K+lane; i < out.stride; i += 32u) dst[i] = 0;
-    sum = __reduce_add_sync(0xffffffffu,sum);
+    sum = sm75::reduce_add(sum);
     if (!lane) {
         out.xamax[slot] = m;
         out.xsum[slot] = sum;

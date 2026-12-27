@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 // Included inside hdlab::fitq10::sm80 by fitq10_rht.cuh.
 // Zero-SMEM warp-register Hadamard + INT8 quant helpers (100% bit-exact to rht_whole_row_i8).
 __device__ __forceinline__ float4 rht_add4(float4 a, float4 b) {
@@ -13,7 +14,7 @@ __device__ __forceinline__ float rht_warp_amax(float m) {
     // Absolute maxima have unsigned float-bit order. Ignore NaNs
     // like fmaxf, preserving NaN for an entirely NaN warp.
     const unsigned valid = __ballot_sync(0xffffffffu, !isnan(m));
-    const unsigned peak = __reduce_max_sync(0xffffffffu, isnan(m) ? 0u : __float_as_uint(m));
+    const unsigned peak = sm75::reduce_max(isnan(m) ? 0u : __float_as_uint(m));
     return valid ? __uint_as_float(peak) : m;
 }
 template<bool Bf16 = false>

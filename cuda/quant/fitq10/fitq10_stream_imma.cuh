@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 // Zero-SMEM-pipeline HBM-streaming IMMA.16832 dense kernels for plain8 and t2 through t6
@@ -19,16 +20,21 @@
 //   * Bit-identical (--fmad=false --ftz=false) to mma_kernel and dense_fast_kernel.
 
 __device__ __forceinline__ uint4 stream_private_v4(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p), "l"(l2_evict_first_policy()));
     return v;
+#else
+    return __ldg(reinterpret_cast<const uint4*>(p));
+#endif
 }
 
 template<bool Fine = false>
 __device__ __forceinline__ uint4 stream_ld_nc_v4(const void* p) {
     uint4 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (Fine) {
         asm volatile("ld.global.nc.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
@@ -38,12 +44,19 @@ __device__ __forceinline__ uint4 stream_ld_nc_v4(const void* p) {
                      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                      : "l"(p));
     }
+#else
+    (void)Fine;
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(p));
+#endif
     return v;
 }
 
 template<bool Fine = false>
 __device__ __forceinline__ uint2 stream_ld_nc_v2(const void* p) {
     uint2 v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (Fine) {
         asm volatile("ld.global.nc.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(v.x), "=r"(v.y)
@@ -53,12 +66,19 @@ __device__ __forceinline__ uint2 stream_ld_nc_v2(const void* p) {
                      : "=r"(v.x), "=r"(v.y)
                      : "l"(p));
     }
+#else
+    (void)Fine;
+    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(p));
+#endif
     return v;
 }
 
 template<bool Fine = false>
 __device__ __forceinline__ uint32_t stream_ld_nc_u32(const void* p) {
     uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (Fine) {
         asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;"
                      : "=r"(v)
@@ -68,6 +88,12 @@ __device__ __forceinline__ uint32_t stream_ld_nc_u32(const void* p) {
                      : "=r"(v)
                      : "l"(p));
     }
+#else
+    (void)Fine;
+    asm volatile("ld.global.nc.u32 %0, [%1];"
+                 : "=r"(v)
+                 : "l"(p));
+#endif
     return v;
 }
 

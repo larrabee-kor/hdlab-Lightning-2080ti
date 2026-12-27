@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "core/sm80_common.hpp"
@@ -49,8 +50,8 @@ __device__ __forceinline__ RouterWinner router_warp_best(RouterWinner a) {
     if constexpr (Decode) {
         // Normalized probabilities are nonnegative, with NaNs already mapped
         // to zero. Signed bit order also places the -1 padding below zero.
-        const float best = __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(a.score)));
-        const unsigned id = __reduce_min_sync(0xffffffffu, a.score == best ? a.id : UINT32_MAX);
+        const float best = __int_as_float(sm75::reduce_max(__float_as_int(a.score)));
+        const unsigned id = sm75::reduce_min(a.score == best ? a.id : UINT32_MAX);
         return {best, id};
     }
     constexpr unsigned Width = 32u;
@@ -80,7 +81,7 @@ __device__ __forceinline__ void router_select_warps(
     // Stripe by rank so each final lane owns an already sorted subsequence.
 #pragma unroll
     for (unsigned i = 0; i < top_k; ++i) {
-        const float best = __int_as_float(__reduce_max_sync(0xffffffffu,__float_as_int(score)));
+        const float best = __int_as_float(sm75::reduce_max(__float_as_int(score)));
         const unsigned first = __ffs(__ballot_sync(0xffffffffu,score == best))-1;
         if (lane == i) candidates[i*warps+warp] = {best,warp*32+first};
         if (lane == first) score = -1.f;

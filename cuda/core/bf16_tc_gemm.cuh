@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #include "core/sm80_common.hpp"
 
@@ -83,10 +84,8 @@ struct CopyTile {
         const bool valid = !Tail || k + (threadIdx.x % 4) * 8 < K;
         #pragma unroll
         for (int i = 0; i < count; ++i) {
-            const auto addr = unsigned(__cvta_generic_to_shared(tile + offset + i * Threads));
             const BF* p = src[i] + (valid ? k : 0);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                         :: "r"(addr), "l"(p), "r"(valid ? bytes[i] : 0) : "memory");
+            sm75::cp_async16_zfill(tile + offset + i * Threads, p, valid ? int(bytes[i]) : 0);
         }
     }
 };
@@ -103,10 +102,8 @@ __device__ __forceinline__ uint4 load(const uint4* tile, unsigned row, unsigned 
 }
 
 __device__ __forceinline__ void mma(float* c, uint4 a, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+    sm75::mma_bf16_m16n8k16_f32(c[0], c[1], c[2], c[3], a.x, a.y, a.z, a.w, b0, b1,
+                                c[0], c[1], c[2], c[3]);
 }
 
 template<int R, int C, bool Fuse>
@@ -202,14 +199,14 @@ static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? h
         a.issue(buf[slot], k);
         b.issue(buf[slot] + BM * 4, k);
         if constexpr (Fuse) u.issue(buf[slot] + (BM + BN) * 4, k);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
     stage(0, 0);
     if (K >= 64) stage(1, 32);
     // Each barrier publishes the current tile and retires all reads of
     // the previous one before that slot is reused two steps ahead.
     auto step = [&](unsigned cur, unsigned write, unsigned k) {
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        sm75::cp_wait<1>();
         __syncthreads();
         stage(write, k);
         acc.update(buf[cur], BM, BN, r, c);
@@ -233,7 +230,7 @@ static __global__ __launch_bounds__(Threads, (BM == 128 && BN == 64 && !Fuse ? h
         }
     }
     // No more overwrites. One wait and barrier cover both remaining tiles.
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    sm75::cp_wait<0>();
     __syncthreads();
     acc.update(buf[cur], BM, BN, r, c);
     if (K >= 64) acc.update(buf[next], BM, BN, r, c);
@@ -286,7 +283,7 @@ static __global__ __launch_bounds__(128) void decode(const BF* w, const BF* up, 
             b.issue(dst + 64, k);
             if constexpr (Fuse) u.issue(dst + 192, k);
         }
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
     unsigned page = 0;
     unsigned k = warp * 32;
@@ -295,13 +292,13 @@ static __global__ __launch_bounds__(128) void decode(const BF* w, const BF* up, 
         while (K - k > 128) {
             k += 128;
             issue(page ^ 1, k, K - k < 32);
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            sm75::cp_wait<1>();
             __syncwarp();
             acc.update(buf[warp][page], 16, 32, 0, 0);
             __syncwarp();
             page ^= 1;
         }
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        sm75::cp_wait<0>();
         __syncwarp();
         acc.update(buf[warp][page], 16, 32, 0, 0);
         __syncwarp();

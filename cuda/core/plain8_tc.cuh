@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 #ifdef __CUDACC__
 #include "int8_mma.cuh"
@@ -105,8 +106,7 @@ static __global__ void gemv(Problem p) {
 }
 
 __device__ __forceinline__ void copy16(int8_t* dst,const int8_t* src,bool valid) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-        :: "r"(unsigned(__cvta_generic_to_shared(dst))),"l"(src),"r"(valid ? 16 : 0) : "memory");
+    sm75::cp_async16_zfill(dst, src, valid ? 16 : 0);
 }
 
 // Each stage covers K=32. Pad by 16 bytes to spread fragment reads across banks.
@@ -121,7 +121,7 @@ __device__ __forceinline__ void stage(int8_t* sm,Problem p,int r,int c,int k) {
         copy16(sm+64*48,p.w.data+b,c+i<p.n);
         if constexpr (Gate) copy16(sm+128*48,p.u.data+b,c+i<p.n);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    sm75::cp_commit();
 }
 
 __device__ __forceinline__ unsigned word(const int8_t* p) {
@@ -145,7 +145,7 @@ static __global__ __launch_bounds__(128) void mma(Problem p) {
     for (int k=0;k<p.k;k+=32) {
         int8_t* tile=sm;
         if constexpr (Pipeline) {
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            sm75::cp_wait<1>();
             __syncthreads();
             stage<Gate>(sm+((k/32+2)%3)*S,p,r0,c0,k+64);
             tile=sm+(k/32%3)*S;

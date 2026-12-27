@@ -1,7 +1,16 @@
+# Modified for the RTX 2080 Ti (sm_75) port.
 # The standalone build has no manifest. Once present, its simple scalar keys
 # are authoritative, including on reconfigure with an existing CMake cache.
+# A 75-only (Turing) build sets its own smaller feature set, so the sm_80
+# manifest does not apply there.
+set(HDLAB_SM75_BUILD OFF)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "75-real")
+  set(HDLAB_SM75_BUILD ON)
+endif()
 set(_manifest "${PROJECT_SOURCE_DIR}/features.toml")
-if(EXISTS "${_manifest}")
+set(_manifest_active FALSE)
+if(EXISTS "${_manifest}" AND NOT HDLAB_SM75_BUILD)
+  set(_manifest_active TRUE)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_manifest}")
   file(STRINGS "${_manifest}" _lines)
   set(_section "")
@@ -24,7 +33,7 @@ if(EXISTS "${_manifest}")
 endif()
 
 function(hdlab_feature flag key fallback)
-  if(EXISTS "${_manifest}")
+  if(_manifest_active)
     if(NOT "${_toml_features_${key}}" MATCHES "^(true|false)$")
       message(FATAL_ERROR "Missing or invalid features.toml boolean ${key}")
     endif()
@@ -36,7 +45,7 @@ function(hdlab_feature flag key fallback)
   if(WIN32 AND flag MATCHES "^HDLAB_ENABLE_MODEL_QWEN(38|4_35B)$" AND NOT ${flag})
     return()
   endif()
-  if(EXISTS "${_manifest}")
+  if(_manifest_active)
     if((${flag} AND NOT fallback) OR (NOT ${flag} AND fallback))
       message(FATAL_ERROR "${flag} conflicts with features.toml ${key}")
     endif()

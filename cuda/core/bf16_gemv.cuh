@@ -1,3 +1,4 @@
+// Modified for the RTX 2080 Ti (sm_75) port.
 #pragma once
 
 #include "core/sm80_common.hpp"
@@ -63,8 +64,7 @@ __device__ __forceinline__ uint32_t pack_pair(float2 x) {
 }
 
 __device__ __forceinline__ void copy16(void* dst, const void* src, unsigned bytes = 16u) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-                 :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src), "r"(bytes) : "memory");
+    sm75::cp_async16_zfill(dst, src, int(bytes));
 }
 
 __device__ __forceinline__ void ldmatrix_x2(uint32_t& b0, uint32_t& b1, const void* addr) {
@@ -76,11 +76,7 @@ __device__ __forceinline__ void ldmatrix_x2(uint32_t& b0, uint32_t& b1, const vo
 __device__ __forceinline__ void mma_m16n8k16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    sm75::mma_bf16_m16n8k16_f32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, d0, d1, d2, d3);
 }
 
 __device__ __forceinline__ void resolve_seg(const Bf16GemvBatch& b, unsigned r,
@@ -268,7 +264,7 @@ void bf16_tc_m8_batch_kernel(const __grid_constant__ Bf16GemvBatch batch, unsign
             const bool valid = Full || col < cols;
             if (group == 0)
                 copy16(&sm.w[slot][r_cp][4u * c_cp_swz], w_row + uint64_t(valid ? col : 0u) * 2u, valid ? 16u : 0u);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            sm75::cp_commit();
         };
 
         const unsigned steps = (cols + 127u) >> 7;
@@ -279,9 +275,9 @@ void bf16_tc_m8_batch_kernel(const __grid_constant__ Bf16GemvBatch batch, unsign
 #pragma unroll 1
         for (unsigned step = 0u; step < steps; ++step) {
             if (step + 1u < steps)
-                asm volatile("cp.async.wait_group 1;" ::: "memory");
+                sm75::cp_wait<1>();
             else
-                asm volatile("cp.async.wait_group 0;" ::: "memory");
+                sm75::cp_wait<0>();
             __syncthreads();
 
             const unsigned k = step << 7;
@@ -387,16 +383,16 @@ void bf16_tc_split_batch_kernel(const __grid_constant__ Bf16GemvBatch batch, uns
         const unsigned row = min(row_base + r, rows - 1u);
         copy16(&w[(k >> 6) & 1u][r][4u * (c ^ (r & 7u))],
                seg.w + 2u * (uint64_t(row) * cols + k + 8u * c));
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
 
     if (k_beg < k_end) stage(k_beg);
     for (unsigned k = k_beg; k < k_end; k += 64u) {
         if (k + 64u < k_end) {
             stage(k + 64u);
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            sm75::cp_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
         }
         __syncthreads();
         const auto& a = w[(k >> 6) & 1u];
@@ -503,7 +499,7 @@ __global__ __launch_bounds__(32*Warps,16/Warps) void bf16_packed_tc_decode_kerne
         copy16(&s.b[0][warp][r][vec(r,v)], valid ? w+offset : w, valid ? 16 : 0);
         if constexpr (FusedSwiglu)
             copy16(&s.b[1][warp][r][vec(r,v)], valid ? up+offset : up, valid ? 16 : 0);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        sm75::cp_commit();
     };
 
     float acc[P][N/16][4] = {};
@@ -512,9 +508,9 @@ __global__ __launch_bounds__(32*Warps,16/Warps) void bf16_packed_tc_decode_kerne
     for (unsigned i = 0; i < steps; ++i) {
         if (i+1 < steps) {
             load(i+1);
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            sm75::cp_wait<1>();
         } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            sm75::cp_wait<0>();
         }
         __syncthreads();
         auto& s = sm.stage[i%2];

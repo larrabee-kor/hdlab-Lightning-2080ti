@@ -17,6 +17,14 @@ target_link_libraries(test_glimmer15_e1 PRIVATE hdlab_glimmer15 hdlab_abi_shim
   hdlab_quant_fitq10 hdlab_core hdlab::headers CUDA::cudart)
 set_target_properties(test_glimmer15_e1 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
 
+# Minimal bench / P=16 steady-state harness for the RTX 2080 Ti measurements.
+set(bench_2080ti_source "${PROJECT_SOURCE_DIR}/tests/models/bench_glimmer15_2080ti.cu")
+set_source_files_properties("${bench_2080ti_source}" PROPERTIES LANGUAGE CXX)
+add_executable(bench_glimmer15_2080ti "${bench_2080ti_source}" ${hdlab_exe_manifest})
+target_link_libraries(bench_glimmer15_2080ti PRIVATE hdlab_glimmer15 hdlab_abi_shim
+  hdlab_quant_fitq10 hdlab_core hdlab::headers CUDA::cudart)
+set_target_properties(bench_glimmer15_2080ti PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools")
+
 if(BUILD_TESTING)
   # Opt-in only, like test_sampling_parallel_gpu.
   add_executable(test_glimmer15_top16_gpu "${PROJECT_SOURCE_DIR}/tests/models/test_glimmer15_top16_gpu.cu" ${hdlab_exe_manifest})

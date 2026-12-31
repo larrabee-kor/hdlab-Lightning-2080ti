@@ -25,6 +25,17 @@ The table follows the benchmark criteria of the upstream README at this fork's b
 - Speculative `C=1` values are from the 64-token test: the DFlash-2 harness of `tests/models/test_glimmer15_e1.cu` (greedy, 64 generated tokens, exact token match against the no-draft greedy answer, `greedy=64/64`), 8-token built-in prompt, draft arena `n_active=2`, `chunk=128`, `guard=256 MiB`. `t2 + t2-only-5L`: `W=6,456.14 MiB`, `F=181.35 MiB`, 450,752 KV tokens; `t2 + t2-only-3L`: `W=6,048.04 MiB`, `F=148.09 MiB`, 518,272 KV tokens. On `t2` the `3L-kor` and `5L-kor` drafters matched `64/64` in this test as well. On `t3` the 3L/5L drafters fail to initialize on 11 GB (`insufficient memory for FITQ draft KV pages and guard`), so `—`. See Limits for the longer server-run divergence.
 - For reference only (not in the upstream table), llama.cpp `5595b90` with the `IQ3_XXS` GGUF (3.06 bpw, 11.75 GiB file, `-ngl 99 -t 4`) gives 834.3 tok/s at `P=512` and 23.37 tok/s decode (`tg128`). The GGUF quantization differs from FITQ, so this does not isolate engine speed.
 
+### Korean answers
+
+Both shipped profiles answered the same 20 short Korean prompts (facts, summaries, arithmetic, instructions, code and reading), once each, with temperature 0 and `max_tokens=4096`.
+
+| Profile | Correct (graded by hand) | Mean decode |
+|---|---:|---:|
+| [t3](configs/2080ti-t3.toml) | 20/20 | 40.4 tok/s |
+| [t2](configs/2080ti-t2.toml) | 19/20 | 59.6 tok/s |
+
+`t2` missed one instruction prompt: asked to pick the item that is not a fruit, it answered "none" instead of "potato". Some correct answers failed a strict automatic string check because of their format and were accepted by hand. This is a small in-house check, not a standard benchmark.
+
 ## Build and download
 
 Use an x86-64 Linux shell under WSL with a working NVIDIA GPU, CUDA Toolkit (tested with 13.3.1), CMake 3.24+, Make, a C++20 compiler, Python 3.10+, Rust **1.100.1** and the Hugging Face CLI (`hf`). Run from the repository root with CUDA tools on PATH. Use the default Cargo target directory.
